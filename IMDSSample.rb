@@ -50,7 +50,7 @@ def validate_attested_document(signature, expected_nonce)
   aia = cert.extensions.find { |extension| extension.oid == 'authorityInfoAccess' }
   issuer_url = aia&.value&.match(/CA Issuers - URI:(https?:\/\/\S+)/)&.[](1)
   if issuer_url
-    certificates << OpenSSL::X509::Certificate.new(URI.open(issuer_url, read_timeout: 30, open_timeout: 30).read)
+    certificates << OpenSSL::X509::Certificate.new(URI(issuer_url).open(read_timeout: 30, open_timeout: 30).read)
   end
   unless p7.verify(certificates, store, nil, OpenSSL::PKCS7::BINARY)
     raise "Attested-document signature or certificate chain is invalid: #{p7.error_string}"
@@ -61,8 +61,8 @@ end
 
 if $PROGRAM_NAME == __FILE__
   nonce = Array.new(10) { SecureRandom.random_number(10) }.join
-  metadata = URI.open("#{URL_METADATA}&nonce=#{nonce}", 'Metadata' => 'true', proxy: nil,
-                      read_timeout: 30, open_timeout: 30).read
+  metadata = URI("#{URL_METADATA}&nonce=#{nonce}").open('Metadata' => 'true', proxy: nil,
+                                                     read_timeout: 30, open_timeout: 30).read
   response = JSON.parse(metadata)
   raise 'Attested document is not PKCS#7 encoded' unless response.fetch('encoding').downcase == 'pkcs7'
 
