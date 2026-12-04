@@ -2,55 +2,71 @@ require 'base64'
 require 'openssl'
 require 'open-uri'
 require 'json'
+require 'securerandom'
+require 'time'
+require 'date'
 
-# change path to the directory where your certs are
-CERT_PATH = '/etc/ssl/certs/'.freeze
 URL_METADATA = 'http://169.254.169.254/metadata/attested/document?api-version=2025-04-07'.freeze
 
-# Proxies must be bypassed when calling Azure IMDS
-# depending on your Ruby version you can do URI.open instead of open
-metadata = open(URL_METADATA, 'Metadata' => 'true', :proxy => nil).read
-parsed_metadata = JSON.parse(metadata)
+def validate_attested_data(content, expected_nonce)
+  data = JSON.parse(content)
+  raise 'Attested-document nonce does not match the request' unless data.fetch('nonce') == expected_nonce
 
-signature = parsed_metadata['signature']
-decoded_signature = Base64.decode64(signature)
+  expires_on = data.fetch('timeStamp').fetch('expiresOn')
+  unless expires_on.is_a?(String) && expires_on.match?(/\A\d{2}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} [+-]\d{4}\z/)
+    raise 'Attested document has an invalid expiry timestamp'
+  end
+  parsed_expiry = DateTime.strptime(expires_on, '%m/%d/%y %H:%M:%S %z')
+  unless parsed_expiry.strftime('%m/%d/%y %H:%M:%S %z') == expires_on.sub(/-0000\z/, '+0000')
+    raise 'Attested document has an invalid expiry timestamp'
+  end
+  expiry = parsed_expiry.to_time
+  raise 'Attested document is expired' unless expiry > Time.now
 
-p7 = OpenSSL::PKCS7.new(decoded_signature)
-cert = p7.certificates[0]
-extensions = cert.extensions
-
-ca_issuers = extensions.select { |ext| ext.value.include? 'CA Issuers' }
-unless ca_issuers.length && ca_issuers[0].value.split('\n').length
-  puts 'No CA Issuers found'
-  return
+  data
 end
-ca_value = ca_issuers[0].value.split("\n")[0]
-url_intermediate_cert = ca_value[ca_value.index('http'), ca_value.index('crt')]
-# depending on your Ruby version you can do URI.open instead of open
-intermediate_cert_content = open(url_intermediate_cert).read
-intermediate_pem = OpenSSL::X509::Certificate.new intermediate_cert_content
 
-store = OpenSSL::X509::Store.new
-if p7.verify([cert], store, nil, OpenSSL::PKCS7::NOVERIFY)
-  puts 'Verification successful'
-  puts p7.data
+def validate_attested_document(signature, expected_nonce)
+  p7 = OpenSSL::PKCS7.new(Base64.strict_decode64(signature))
+  raise 'Expected exactly one attested-document signer' unless p7.signers.length == 1
+
+  signer = p7.signers.first
+  matches = p7.certificates.select { |candidate| candidate.issuer == signer.issuer && candidate.serial == signer.serial }
+  raise 'Unable to identify the attested-document signer certificate' unless matches.length == 1
+
+  cert = matches.first
+
+  san = cert.extensions.find { |extension| extension.oid == 'subjectAltName' }
+  names = san ? OpenSSL::ASN1.decode(OpenSSL::ASN1.decode(san.to_der).value.last.value).value : []
+  unless names.any? { |name| name.tag_class == :CONTEXT_SPECIFIC && name.tag == 2 &&
+    (name.value.downcase == 'metadata.azure.com' || name.value.downcase.end_with?('.metadata.azure.com')) }
+    raise 'Signer certificate is not valid for Azure IMDS'
+  end
+
+  store = OpenSSL::X509::Store.new
+  store.set_default_paths
+  store.purpose = OpenSSL::X509::PURPOSE_ANY
+  certificates = p7.certificates
+  aia = cert.extensions.find { |extension| extension.oid == 'authorityInfoAccess' }
+  issuer_url = aia&.value&.match(/CA Issuers - URI:(https?:\/\/\S+)/)&.[](1)
+  if issuer_url
+    certificates << OpenSSL::X509::Certificate.new(URI.open(issuer_url, read_timeout: 30, open_timeout: 30).read)
+  end
+  unless p7.verify(certificates, store, nil, OpenSSL::PKCS7::BINARY)
+    raise "Attested-document signature or certificate chain is invalid: #{p7.error_string}"
+  end
+
+  validate_attested_data(p7.data, expected_nonce)
 end
-puts
-puts 'Verify main certificate subject and issuer'
-puts "subject= #{cert.subject.to_s[1..-1].gsub!("/", ' ').strip.gsub!(' ', ', ').gsub!('=', ' = ')}"
-puts "issuer = #{cert.issuer.to_s[1..-1].gsub!("/", ', ').strip.gsub!('=', ' = ')}"
-puts
-puts 'Validate intermediate certificate and issuer'
-puts "subject= #{intermediate_pem.subject.to_s[1..-1].gsub!("/", ', ').strip.gsub!('=', ' = ')}"
-puts "issuer = #{intermediate_pem.issuer.to_s[1..-1].gsub!("/", ', ').strip.gsub!('=', ' = ')}"
-puts
-name = OpenSSL::X509::Name.parse(intermediate_pem.issuer.to_s)
-name = name.to_s.split("/")
-cn = name.select { |el| el.include?('CN') }
-# in case your certs have underscores instead of spaces
-root_pem = cn[0].split('=')[1].gsub!(' ', '_')
-puts 'Certificate chain'
-ca = OpenSSL::X509::Certificate.new(File.read(File.join(CERT_PATH, "#{root_pem}.pem")))
-puts 'failed' unless intermediate_pem.verify(ca.public_key) && cert.verify(intermediate_pem.public_key)
 
-puts 'signer.pem: OK'
+if $PROGRAM_NAME == __FILE__
+  nonce = Array.new(10) { SecureRandom.random_number(10) }.join
+  metadata = URI.open("#{URL_METADATA}&nonce=#{nonce}", 'Metadata' => 'true', proxy: nil,
+                      read_timeout: 30, open_timeout: 30).read
+  response = JSON.parse(metadata)
+  raise 'Attested document is not PKCS#7 encoded' unless response.fetch('encoding').downcase == 'pkcs7'
+
+  data = validate_attested_document(response.fetch('signature'), nonce)
+  puts 'Validated attested data:'
+  puts JSON.pretty_generate(data)
+end
