@@ -114,6 +114,36 @@ try
         Assert-Rejected { Invoke-Sample 'ValidateSignerName' @($certificate) } 'not valid for Azure IMDS'
     }
 
+    foreach ($domain in @('metadata.azure.us', 'metadata.azure.cn'))
+    {
+        $domainCertificates = @(
+            (New-TestCertificate -DnsNames @($domain)),
+            (New-TestCertificate -DnsNames @('unrelated.example', "region.$domain".ToUpperInvariant())),
+            (New-TestCertificate -DnsNames @("$domain.example")),
+            (New-TestCertificate -DnsNames @("not$domain"))
+        )
+        try
+        {
+            Invoke-Sample 'ValidateSignerName' @($domainCertificates[0])
+            Invoke-Sample 'ValidateSignerName' @($domainCertificates[1])
+            foreach ($certificate in $domainCertificates[2..3])
+            {
+                Assert-Rejected { Invoke-Sample 'ValidateSignerName' @($certificate) } 'not valid for Azure IMDS'
+            }
+
+            $domainCms = New-Cms $payload @($domainCertificates[0])
+            $domainResponse = New-Response $domainCms.Encode()
+            Assert-Rejected { Invoke-Sample 'ParseAttestedResponse' @($domainResponse, $nonce) } 'chain is not trusted'
+        }
+        finally
+        {
+            foreach ($certificate in $domainCertificates)
+            {
+                $certificate.Dispose()
+            }
+        }
+    }
+
     $cms = New-Cms $payload @($certificates[0])
     $cms.CheckSignature($true)
     $response = New-Response $cms.Encode()

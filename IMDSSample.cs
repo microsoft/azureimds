@@ -18,6 +18,12 @@ namespace Samples
         const string ImdsServer = "http://169.254.169.254";
         const string InstanceEndpoint = ImdsServer + "/metadata/instance";
         const string AttestedEndpoint = ImdsServer + "/metadata/attested/document";
+        private static readonly string[] ImdsSignerDomains =
+        {
+            "metadata.azure.com",
+            "metadata.azure.us",
+            "metadata.azure.cn"
+        };
 
         static async Task Main(string[] args)
         {
@@ -99,10 +105,13 @@ namespace Samples
                 var subjectAlternativeName = new X509SubjectAlternativeNameExtension(extension.RawData, extension.Critical);
                 foreach (string dnsName in subjectAlternativeName.EnumerateDnsNames())
                 {
-                    if (string.Equals(dnsName, "metadata.azure.com", StringComparison.OrdinalIgnoreCase) ||
-                        dnsName.EndsWith(".metadata.azure.com", StringComparison.OrdinalIgnoreCase))
+                    foreach (string domain in ImdsSignerDomains)
                     {
-                        return;
+                        if (string.Equals(dnsName, domain, StringComparison.OrdinalIgnoreCase) ||
+                            dnsName.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return;
+                        }
                     }
                 }
             }

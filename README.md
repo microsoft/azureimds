@@ -13,6 +13,11 @@ operating system trust store with online revocation checks. Certificate-chain or
 revocation failures are fatal; ensure the VM can reach the issuer's certificate
 and revocation endpoints.
 
+Recognized signer domains are `metadata.azure.com` (public Azure),
+`metadata.azure.us` (Azure Government), and `metadata.azure.cn` (Azure operated by
+21Vianet), including their subdomains, as listed in the
+[IMDS signature validation guidance](https://learn.microsoft.com/en-us/azure/virtual-machines/instance-metadata-service#signature-validation-guidance).
+
 The signed payload is displayed only after the request nonce matches and its
 `timeStamp.expiresOn` is valid and has not passed. Keep the system clock accurate.
 Each attestation request uses a new cryptographically random 10-digit nonce,
