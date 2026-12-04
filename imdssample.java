@@ -7,6 +7,7 @@ import java.net.Proxy;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.SecureRandom;
 import java.security.cert.CertPathBuilder;
 import java.security.cert.CertStore;
 import java.security.cert.CollectionCertStoreParameters;
@@ -21,6 +22,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
@@ -47,7 +51,6 @@ public class IMDSSample
     public static final String ImdsServer = "http://169.254.169.254";
     public static final String InstanceEndpoint = ImdsServer + "/metadata/instance";
     public static final String AttestedEndpoint = ImdsServer + "/metadata/attested/document";
-    public static final String NonceValue = "123456";
     
     public static void main(String[] args)
     {
@@ -56,8 +59,9 @@ public class IMDSSample
         ParseInstanceResponse(result);
 
         // Make Attested call and parse the response
-        result = QueryAttestedEndpoint();
-        ParseAttestedResponse(result);
+        String nonce = GenerateNonce();
+        result = QueryAttestedEndpoint(nonce);
+        ParseAttestedResponse(result, nonce);
     }
     
     private static void ParseInstanceResponse(String response)
@@ -65,15 +69,26 @@ public class IMDSSample
         System.out.println("Instance response: " + response);
     }
     
-    private static void ParseAttestedResponse(String response)
+    private static String GenerateNonce()
+    {
+        SecureRandom random = new SecureRandom();
+        StringBuilder nonce = new StringBuilder(10);
+        for(int i = 0; i < 10; i++)
+        {
+            nonce.append(random.nextInt(10));
+        }
+        return nonce.toString();
+    }
+
+    private static void ParseAttestedResponse(String response, String expectedNonce)
     {
         System.out.println("Parsing Attested response");
         AttestedDocument document = new Gson().fromJson(response, AttestedDocument.class);
         byte[] decoded = Base64.decode(document.signature);
-        ValidateAttestedData(decoded);
+        ValidateAttestedData(decoded, expectedNonce);
     }
     
-    private static void ValidateAttestedData(byte[] decoded)
+    private static void ValidateAttestedData(byte[] decoded, String expectedNonce)
     {
         try
         {
@@ -112,11 +127,7 @@ public class IMDSSample
             }
 
             String signedDataString = new String((byte[])signedData.getContent(), StandardCharsets.UTF_8);
-            AttestedData data = new Gson().fromJson(signedDataString, AttestedData.class);
-            if(data == null || !NonceValue.equals(data.nonce))
-            {
-                throw new SecurityException("Attested-document nonce does not match the request");
-            }
+            ValidateAttestedPayload(signedDataString, expectedNonce);
 
             System.out.println("Attested data: " + signedDataString);
             System.out.println("Nonce values match");
@@ -125,6 +136,23 @@ public class IMDSSample
         catch(Exception ex)
         {
             throw new SecurityException("Attested-document validation failed", ex);
+        }
+    }
+
+    private static void ValidateAttestedPayload(String content, String expectedNonce)
+    {
+        AttestedData data = new Gson().fromJson(content, AttestedData.class);
+        if(data == null || !expectedNonce.equals(data.nonce))
+        {
+            throw new SecurityException("Attested-document nonce does not match the request");
+        }
+
+        if(data.timeStamp == null || data.timeStamp.expiresOn == null ||
+            !OffsetDateTime.parse(data.timeStamp.expiresOn, DateTimeFormatter
+                .ofPattern("MM/dd/uu HH:mm:ss xx", Locale.ROOT)
+                .withResolverStyle(ResolverStyle.STRICT)).toInstant().isAfter(java.time.Instant.now()))
+        {
+            throw new SecurityException("Attested document is expired or has no expiry timestamp");
         }
     }
 
@@ -206,9 +234,9 @@ public class IMDSSample
         return QueryImds(InstanceEndpoint, "2023-07-01");       
     }
     
-    private static String QueryAttestedEndpoint()
+    private static String QueryAttestedEndpoint(String expectedNonce)
     {
-        String nonce = "nonce=" + NonceValue;
+        String nonce = "nonce=" + expectedNonce;
         return QueryImds(AttestedEndpoint, "2023-07-01", nonce);
     }
     
@@ -242,7 +270,7 @@ public class IMDSSample
         }
         catch(Exception ex)
         {
-            return "";
+            throw new IllegalStateException("IMDS request failed", ex);
         }
     }
     
