@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -17,7 +18,12 @@ namespace Samples
         const string ImdsServer = "http://169.254.169.254";
         const string InstanceEndpoint = ImdsServer + "/metadata/instance";
         const string AttestedEndpoint = ImdsServer + "/metadata/attested/document";
-        const string NonceValue = "123456";
+        private static readonly string[] ImdsSignerDomains =
+        {
+            "metadata.azure.com",
+            "metadata.azure.us",
+            "metadata.azure.cn"
+        };
 
         static async Task Main(string[] args)
         {
@@ -26,66 +32,115 @@ namespace Samples
             ParseInstanceResponse(result);
 
             // Make Attested call and parse the response
-            result = await QueryAttestedEndpoint();
-            ParseAttestedResponse(result);
+            string nonce = GenerateNonce();
+            result = await QueryAttestedEndpoint(nonce);
+            ParseAttestedResponse(result, nonce);
         }
 
-        private static void ParseAttestedResponse(string response)
+        private static void ParseAttestedResponse(string response, string expectedNonce)
         {
             Console.WriteLine("Parsing Attested response");
             AttestedDocument document = (AttestedDocument)SerializeObjectFromJsonString(typeof(AttestedDocument), response);
-            ValidateCertificate(document);
-            ValidateAttestedData(document);
+            if (document == null ||
+                !string.Equals(document.Encoding, "pkcs7", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrEmpty(document.Signature))
+            {
+                throw new CryptographicException("Attested document is not PKCS#7 encoded.");
+            }
+
+            SignedCms signedCms = new SignedCms();
+            signedCms.Decode(Convert.FromBase64String(document.Signature));
+            if (signedCms.SignerInfos.Count != 1)
+            {
+                throw new CryptographicException("Expected exactly one attested-document signer.");
+            }
+
+            signedCms.SignerInfos[0].CheckSignature(verifySignatureOnly: true);
+            ValidateCertificate(signedCms);
+            ValidateAttestedData(signedCms, expectedNonce);
         }
 
-        private static void ValidateCertificate(AttestedDocument document)
+        private static void ValidateCertificate(SignedCms signedCms)
         {
-            try
+            X509Certificate2 cert = signedCms.SignerInfos[0].Certificate;
+            if (cert == null)
             {
-                // Build certificate from response
-                X509Certificate2 cert = new X509Certificate2(System.Text.Encoding.UTF8.GetBytes(document.Signature));
+                throw new CryptographicException("The attested-document signer certificate is missing.");
+            }
 
-                // Build certificate chain
-                X509Chain chain = new X509Chain();
-                chain.Build(cert);
+            ValidateSignerName(cert);
 
-                // Print certificate chain information
+            using (X509Chain chain = new X509Chain())
+            {
+                chain.ChainPolicy.RevocationMode = X509RevocationMode.Online;
+                chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
+                chain.ChainPolicy.VerificationFlags = X509VerificationFlags.NoFlag;
+                chain.ChainPolicy.ExtraStore.AddRange(signedCms.Certificates);
+                if (!chain.Build(cert))
+                {
+                    throw new CryptographicException("Attested-document signer certificate chain is not trusted.");
+                }
+
                 foreach (X509ChainElement element in chain.ChainElements)
                 {
                     Console.WriteLine("Element issuer: {0}", element.Certificate.Issuer);
                     Console.WriteLine("Element subject: {0}", element.Certificate.Subject);
                     Console.WriteLine("Element certificate valid until: {0}", element.Certificate.NotAfter);
-                    Console.WriteLine("Element certificate is valid: {0}", element.Certificate.Verify());
                     Console.WriteLine("Element error status length: {0}", element.ChainElementStatus.Length);
                     Console.WriteLine("Element information: {0}", element.Information);
                     Console.WriteLine("Number of element extensions: {0}{1}", element.Certificate.Extensions.Count, Environment.NewLine);
                 }
             }
-            catch (CryptographicException ex)
-            {
-                Console.WriteLine("Exception: {0}", ex);
-            }
         }
 
-        private static void ValidateAttestedData(AttestedDocument document)
+        private static void ValidateSignerName(X509Certificate2 cert)
         {
-            try
+            foreach (X509Extension extension in cert.Extensions)
             {
-                byte[] blob = Convert.FromBase64String(document.Signature);
-                SignedCms signedCms = new SignedCms();
-                signedCms.Decode(blob);
-                string result = Encoding.UTF8.GetString(signedCms.ContentInfo.Content);
-                Console.WriteLine("Attested data: {0}", result);
-                AttestedData data = SerializeObjectFromJsonString(typeof(AttestedData), result) as AttestedData;
-                if (data.Nonce.Equals(NonceValue))
+                if (extension.Oid.Value != "2.5.29.17")
                 {
-                    Console.WriteLine("Nonce values match");
+                    continue;
+                }
+
+                var subjectAlternativeName = new X509SubjectAlternativeNameExtension(extension.RawData, extension.Critical);
+                foreach (string dnsName in subjectAlternativeName.EnumerateDnsNames())
+                {
+                    foreach (string domain in ImdsSignerDomains)
+                    {
+                        if (string.Equals(dnsName, domain, StringComparison.OrdinalIgnoreCase) ||
+                            dnsName.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return;
+                        }
+                    }
                 }
             }
-            catch (Exception ex)
+
+            throw new CryptographicException("Signer certificate is not valid for Azure IMDS.");
+        }
+
+        private static void ValidateAttestedData(SignedCms signedCms, string expectedNonce)
+        {
+            string result = Encoding.UTF8.GetString(signedCms.ContentInfo.Content);
+            AttestedData data = SerializeObjectFromJsonString(typeof(AttestedData), result) as AttestedData;
+            if (data == null || string.IsNullOrEmpty(expectedNonce) ||
+                !string.Equals(data.Nonce, expectedNonce, StringComparison.Ordinal))
             {
-                Console.WriteLine("Error checking signature blob: '{0}'", ex);
+                throw new CryptographicException("Attested-document nonce does not match the request.");
             }
+
+            DateTimeOffset expiresOn;
+            string[] timestampFormats = { "M/d/yy H:mm:ss zzz", "M/d/yyyy H:mm:ss zzz", "O" };
+            if (data.TimeStamp == null ||
+                !DateTimeOffset.TryParseExact(data.TimeStamp.ExpiryDate, timestampFormats, CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out expiresOn) ||
+                DateTimeOffset.UtcNow > expiresOn)
+            {
+                throw new CryptographicException("Attested-document expiry is missing, invalid, or in the past.");
+            }
+
+            Console.WriteLine("Attested data: {0}", result);
+            Console.WriteLine("Nonce values match");
         }
 
         private static void ParseInstanceResponse(string response)
@@ -99,10 +154,20 @@ namespace Samples
             return QueryImds(InstanceEndpoint, "2023-07-01");
         }
 
-        private static Task<string> QueryAttestedEndpoint()
+        private static string GenerateNonce()
         {
-            string nonce = "nonce=" + NonceValue;
-            return QueryImds(AttestedEndpoint, "2023-07-01", nonce);
+            // IMDS documents a 10-digit nonce, which limits entropy to about 33 bits.
+            char[] nonce = new char[10];
+            for (int i = 0; i < nonce.Length; i++)
+            {
+                nonce[i] = (char)('0' + RandomNumberGenerator.GetInt32(10));
+            }
+            return new string(nonce);
+        }
+
+        private static Task<string> QueryAttestedEndpoint(string nonce)
+        {
+            return QueryImds(AttestedEndpoint, "2023-07-01", "nonce=" + Uri.EscapeDataString(nonce));
         }
 
         // Query IMDS server and retrieve JSON result
@@ -142,14 +207,8 @@ namespace Samples
         private static object SerializeObjectFromJsonString(Type objectType, string json)
         {
             DataContractJsonSerializer jsonSerializer = new DataContractJsonSerializer(objectType);
-            using (MemoryStream memoryStream = new MemoryStream())
-            using (StreamWriter writer = new StreamWriter(memoryStream))
+            using (MemoryStream memoryStream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
             {
-                // Prepare stream
-                writer.Write(json);
-                memoryStream.Position = 0;
-
-                // Serialize object
                 return jsonSerializer.ReadObject(memoryStream);
             }
         }
